@@ -6,6 +6,7 @@ Run with:
     .venv\\Scripts\\pythonw test_live.py
 """
 import sys
+import time
 
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtGui import QIcon
@@ -13,8 +14,8 @@ from PyQt6.QtGui import QIcon
 import main as m
 
 
-def fake_execute_shutdown_command(seconds):
-    print(f"[TEST MODE] Would have run: shutdown /s /t {seconds}  -- not actually run")
+def fake_schedule_shutdown(epoch):
+    print(f"[TEST MODE] Would have scheduled the shutdown task for {time.ctime(epoch)}  -- not actually scheduled")
     return True
 
 
@@ -24,7 +25,7 @@ if __name__ == "__main__":
     m.load_bundled_fonts()
 
     main_window = m.LifeControlButtonApp()
-    main_window.execute_shutdown_command = fake_execute_shutdown_command
+    main_window.schedule_shutdown = fake_schedule_shutdown
 
     main_window.center_window_on_primary_monitor()
     main_window.show()

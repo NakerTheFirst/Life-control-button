@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import winreg
+from datetime import datetime, timedelta
 from xml.sax.saxutils import escape
 
 from PyQt6.QtCore import (QEasingCurve, QEvent, QPoint, QPointF, QRectF, Qt,
@@ -86,69 +87,20 @@ def resource_path(*relative_parts):
     return os.path.join(base_dir, *relative_parts)
 
 
-def schedule_state_path():
-    """File remembering when the scheduled shutdown will fire. Windows offers no
-    way to query a pending `shutdown /s /t`, so the app keeps its own note"""
-    base_dir = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
-    return os.path.join(base_dir, 'LifeControlButton', 'scheduled_shutdown.txt')
-
-
-def save_scheduled_epoch(epoch):
-    """Best effort only: a failed write must never get in the way of the shutdown"""
-    try:
-        os.makedirs(os.path.dirname(schedule_state_path()), exist_ok=True)
-        with open(schedule_state_path(), 'w', encoding='ascii') as state_file:
-            state_file.write(str(int(epoch)))
-    except OSError:
-        pass
-
-
-def clear_scheduled_epoch():
-    try:
-        os.remove(schedule_state_path())
-    except OSError:
-        pass
-
-
-def last_boot_epoch():
-    """When the current session booted, from the uptime tick counter"""
-    kernel32.GetTickCount64.restype = ctypes.c_uint64
-    return time.time() - kernel32.GetTickCount64() / 1000
-
-
-def last_shutdown_epoch():
-    """When the machine last shut down cleanly, from the registry. Catches
-    fast-startup shutdowns, whose hibernated kernel keeps the uptime counter
-    running across the power-off"""
-    try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
-                            r'SYSTEM\CurrentControlSet\Control\Windows') as windows_key:
-            filetime = int.from_bytes(winreg.QueryValueEx(windows_key, 'ShutdownTime')[0], 'little')
-    except OSError:
-        return 0.0
-    return filetime / 10_000_000 - 11_644_473_600  # 100 ns ticks since 1601 to Unix epoch
-
-
-def load_pending_epoch():
-    """The remembered shutdown moment, if it is still ahead of us; stale or
-    unreadable state is cleared and reported as no pending shutdown. A pending
-    `shutdown /s /t` dies with the session, so a note older than the last boot
-    or shutdown is stale even when its moment has not yet passed"""
-    try:
-        state_path = schedule_state_path()
-        with open(state_path, encoding='ascii') as state_file:
-            epoch = int(state_file.read().strip())
-        noted_at = os.path.getmtime(state_path)
-    except (OSError, ValueError):
-        return None
-    if epoch <= time.time() or noted_at < max(last_boot_epoch(), last_shutdown_epoch()):
-        clear_scheduled_epoch()
-        return None
-    return epoch
-
-
 STARTUP_RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
 STARTUP_TASK_NAME = 'LifeControlButton'
+SHUTDOWN_TASK_NAME = 'LifeControlButtonShutdown'
+FIRE_SHUTDOWN_FLAG = '--fire-shutdown'
+
+# The shutdown task fires this long ahead of the moment and hands `shutdown /t`
+# the rest: Windows shows its native ten-minute sign-out warning (time to reach
+# a save point), open apps are force-closed (/t above 0 implies /f), and
+# `shutdown /a` can still cancel within that window
+SHUTDOWN_WARNING_S = 10 * 60
+# A moment slept through (or missed while the PC was off) still fires on wake
+# within this window; past it the task expires, so the next morning stays up
+SHUTDOWN_CATCH_UP_S = 3 * 3600
+ERROR_SHUTDOWN_IN_PROGRESS = 1190
 
 # A logon-triggered scheduled task fires the moment the session starts, ahead
 # of the Run-key startup queue Explorer deliberately staggers. Element order
@@ -188,9 +140,62 @@ STARTUP_TASK_XML = """<?xml version="1.0" encoding="UTF-16"?>
 </Task>
 """
 
+# The shutdown itself is a one-time task on the wall clock. A `shutdown /s /t`
+# countdown stands still while the PC sleeps, so every hour asleep pushed the
+# shutdown an hour later; a time trigger fires at the clock time regardless.
+# A moment slept through or missed while off is caught by StartWhenAvailable
+# and, as a safety net, by triggers on every wake (Power-Troubleshooter event
+# 1, logged once the clock has caught up) and logon - fire_shutdown() ignores
+# those until the moment is due. Boundaries are written in UTC so a summer-time
+# change in between cannot shift them; every trigger carries the end boundary
+# so DeleteExpiredTaskAfter can clear the task. The action relaunches this app
+# with FIRE_SHUTDOWN_FLAG and the target epoch (running shutdown.exe directly
+# would flash a console window); the epoch in the arguments is also what the
+# countdown reads back.
+SHUTDOWN_TASK_XML = """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <TimeTrigger>
+      <StartBoundary>{start}</StartBoundary>
+      <EndBoundary>{end}</EndBoundary>
+    </TimeTrigger>
+    <EventTrigger>
+      <EndBoundary>{end}</EndBoundary>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="System"&gt;&lt;Select Path="System"&gt;*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+    </EventTrigger>
+    <LogonTrigger>
+      <EndBoundary>{end}</EndBoundary>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>
+    <DeleteExpiredTaskAfter>PT0S</DeleteExpiredTaskAfter>
+    <Priority>2</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{command}</Command>
+      <Arguments>{arguments}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"""
+
 
 def startup_command():
-    """What the logon task runs: the frozen exe, or pythonw + this script in
+    """What both tasks run: the frozen exe, or pythonw + this script in
     development. Returned as (command, arguments) as the task XML wants them"""
     if getattr(sys, 'frozen', False):
         return sys.executable, ''
@@ -199,13 +204,30 @@ def startup_command():
 
 
 def run_schtasks(*arguments):
+    """Run schtasks without a console window; the result keeps its output so
+    callers can show the complaint or read a query back"""
     result = subprocess.run(['schtasks', *arguments],
                             creationflags=subprocess.CREATE_NO_WINDOW,
                             capture_output=True,
-                            text=True)
+                            encoding='oem', errors='replace')
     if result.returncode != 0:
         print(result.stderr.strip() or result.stdout.strip(), file=sys.stderr)
-    return result.returncode
+    return result
+
+
+def register_task(name, task_xml):
+    """Create or replace a task from its XML, via the file schtasks /create wants"""
+    xml_file = tempfile.NamedTemporaryFile(mode='w', suffix='.xml', encoding='utf-16', delete=False)
+    try:
+        with xml_file:
+            xml_file.write(task_xml)
+        return run_schtasks('/create', '/f', '/tn', name, '/xml', xml_file.name)
+    finally:
+        os.remove(xml_file.name)
+
+
+def current_user():
+    return f"{os.environ['USERDOMAIN']}\\{os.environ['USERNAME']}"
 
 
 def remove_startup_run_key():
@@ -220,17 +242,10 @@ def remove_startup_run_key():
 def install_startup():
     """Register the logon task — per-user trigger and interactive token, so no
     elevation is needed. Exits non-zero with schtasks' complaint on stderr"""
-    user = f"{os.environ['USERDOMAIN']}\\{os.environ['USERNAME']}"
     command, arguments = startup_command()
-    task_xml = STARTUP_TASK_XML.format(user=escape(user), command=escape(command),
+    task_xml = STARTUP_TASK_XML.format(user=escape(current_user()), command=escape(command),
                                        arguments=escape(arguments))
-    xml_file = tempfile.NamedTemporaryFile(mode='w', suffix='.xml', encoding='utf-16', delete=False)
-    try:
-        with xml_file:
-            xml_file.write(task_xml)
-        exit_code = run_schtasks('/create', '/f', '/tn', STARTUP_TASK_NAME, '/xml', xml_file.name)
-    finally:
-        os.remove(xml_file.name)
+    exit_code = register_task(STARTUP_TASK_NAME, task_xml).returncode
     if exit_code == 0:
         remove_startup_run_key()
     return exit_code
@@ -242,6 +257,61 @@ def uninstall_startup():
     run_schtasks('/delete', '/f', '/tn', STARTUP_TASK_NAME)
     remove_startup_run_key()
     return 0
+
+
+def task_boundary(epoch):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
+
+
+def schedule_shutdown_task(epoch):
+    """Register the wall-clock shutdown task for the given moment, replacing any
+    earlier one. A moment closer than the warning window fires a few seconds
+    from now and simply gets a shorter warning. Returns schtasks' result"""
+    command, arguments = startup_command()
+    arguments = f'{arguments} {FIRE_SHUTDOWN_FLAG} {int(epoch)}'.strip()
+    start = max(epoch - SHUTDOWN_WARNING_S, time.time() + 5)
+    task_xml = SHUTDOWN_TASK_XML.format(start=task_boundary(start),
+                                        end=task_boundary(epoch + SHUTDOWN_CATCH_UP_S),
+                                        user=escape(current_user()), command=escape(command),
+                                        arguments=escape(arguments))
+    return register_task(SHUTDOWN_TASK_NAME, task_xml)
+
+
+def load_pending_epoch():
+    """The scheduled shutdown moment, read back from the task's arguments, if it
+    is still ahead of us. No task (or one deleted to cancel) means none pending"""
+    result = run_schtasks('/query', '/tn', SHUTDOWN_TASK_NAME, '/xml')
+    match = re.search(rf'{FIRE_SHUTDOWN_FLAG} (\d+)', result.stdout or '')
+    if result.returncode != 0 or not match:
+        return None
+    epoch = int(match.group(1))
+    return epoch if epoch > time.time() else None
+
+
+def fire_shutdown(epoch):
+    """The task's action, also run on every wake and logon while the task lives,
+    so it only acts from the warning window until the catch-up window closes.
+    Starts Windows' shutdown with the seconds left - the full warning if the
+    moment was slept through - then retires the task, so a later wake cannot
+    fire it again after a `shutdown /a` in the warning window. Any shutdown already
+    pending (an old countdown, an update restart) is replaced, since ours is
+    due now and must not be lost to error 1190"""
+    remaining = round(epoch - time.time())
+    if not -SHUTDOWN_CATCH_UP_S <= remaining <= SHUTDOWN_WARNING_S + 15:
+        return 0
+    command = ['shutdown', '/s', '/t', str(remaining if remaining > 0 else SHUTDOWN_WARNING_S)]
+
+    def run(arguments):
+        return subprocess.run(arguments, creationflags=subprocess.CREATE_NO_WINDOW,
+                              capture_output=True).returncode
+
+    exit_code = run(command)
+    if exit_code == ERROR_SHUTDOWN_IN_PROGRESS:
+        run(['shutdown', '/a'])
+        exit_code = run(command)
+    if exit_code == 0:
+        run_schtasks('/delete', '/f', '/tn', SHUTDOWN_TASK_NAME)
+    return exit_code
 
 
 def load_bundled_fonts():
@@ -1048,22 +1118,18 @@ class LifeControlButtonApp(QMainWindow):
         alpha = round(CARD_PULSE_ALPHA_MIN + phase * (CARD_PULSE_ALPHA_MAX - CARD_PULSE_ALPHA_MIN))
         self.card_glow.setColor(QColor(251, 54, 64, alpha))
 
-    def execute_shutdown_command(self, seconds):
+    def schedule_shutdown(self, epoch):
         """Schedule a shutdown, return True if successful and show any error otherwise"""
         try:
-            result = subprocess.run(['shutdown', '/s', '/t', str(seconds)],
-                                    creationflags=subprocess.CREATE_NO_WINDOW,
-                                    capture_output=True,
-                                    text=True)
+            result = schedule_shutdown_task(epoch)
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to schedule shutdown: {str(e)}")
             return False
 
         if result.returncode != 0:
-            details = (result.stderr or result.stdout).strip() or f"shutdown exited with code {result.returncode}"
+            details = (result.stderr or result.stdout).strip() or f"schtasks exited with code {result.returncode}"
             QMessageBox.critical(self, "Error", f"Failed to schedule shutdown:\n{details}")
             return False
-        save_scheduled_epoch(time.time() + seconds)
         return True
 
     def dispatch_shutdown(self):
@@ -1073,20 +1139,22 @@ class LifeControlButtonApp(QMainWindow):
             self.set_shutdown_after()
 
     def set_shutdown_time(self):
+        # Built on the calendar rather than as a seconds difference, so a
+        # summer-time change before the moment cannot shift it by an hour
         target_time = self.time_edit.time()
-        now = QTime.currentTime()
-        seconds_until_shutdown = now.secsTo(target_time)
+        now = datetime.now()
+        moment = now.replace(hour=target_time.hour(), minute=target_time.minute(), second=0, microsecond=0)
 
-        if seconds_until_shutdown <= 0:
-            seconds_until_shutdown += 86400  # Adjust for next day
+        if moment <= now:
+            moment += timedelta(days=1)  # Adjust for next day
 
-        if self.execute_shutdown_command(seconds_until_shutdown):
+        if self.schedule_shutdown(moment.timestamp()):
             self.celebrate_and_close()
 
     def set_shutdown_after(self):
-        seconds = self.duration_spinbox.value() * 60
+        epoch = time.time() + self.duration_spinbox.value() * 60
 
-        if self.execute_shutdown_command(seconds):
+        if self.schedule_shutdown(epoch):
             self.celebrate_and_close()
 
     def celebrate_and_close(self):
@@ -1123,7 +1191,7 @@ class LifeControlButtonApp(QMainWindow):
         self.update_countdown()
 
     def update_countdown(self):
-        """Tick the button text, recomputed from the clock so sleep cannot skew it"""
+        """Tick the button text, recomputed from the wall clock the task fires on"""
         remaining = int(self.shutdown_epoch - time.time())
         if remaining <= 0:
             self.leave_countdown_mode()
@@ -1134,9 +1202,8 @@ class LifeControlButtonApp(QMainWindow):
 
     def leave_countdown_mode(self):
         """The shutdown moment passed yet the machine is still up (cancelled outside
-        the app), so clear the stale note and hand the button back"""
+        the app with `shutdown /a` during the warning), so hand the button back"""
         self.countdown_timer.stop()
-        clear_scheduled_epoch()
         self.control_button.setEnabled(True)
         self.control_button.setStyleSheet(BUTTON_STYLE_NORMAL)
         self.control_button.setText("GET LIFE CONTROL")
@@ -1179,6 +1246,9 @@ if __name__ == "__main__":
         sys.exit(install_startup())
     if '--uninstall-startup' in sys.argv[1:]:
         sys.exit(uninstall_startup())
+    # Launched by the shutdown task: start the shutdown and leave, no UI
+    if FIRE_SHUTDOWN_FLAG in sys.argv[1:]:
+        sys.exit(fire_shutdown(int(sys.argv[sys.argv.index(FIRE_SHUTDOWN_FLAG) + 1])))
 
     app = QApplication(sys.argv)
 
