@@ -44,9 +44,9 @@ pythonw main.py
 `pythonw` avoids opening a console window.
 
 ## How the shutdown is scheduled
-The app registers a one-time scheduled task named `LifeControlButtonShutdown` for the chosen clock time, so sleeping the PC in the meantime does not push the shutdown later. A minute before the moment the task starts the native Windows `shutdown`, which shows its usual warning. If the PC was asleep or off at that moment, it shuts down a minute after you wake it or log in, for up to 3 hours afterwards; past that the task expires and the PC stays up. The task runs the exe from wherever you extracted it, so don't move the folder while a shutdown is pending.
+The app registers a one-time scheduled task named `LifeControlButtonShutdown` for the chosen clock time, so sleeping the PC in the meantime does not push the shutdown later. Ten minutes before the moment the task starts the native Windows `shutdown`, which shows its usual sign-out warning - time to reach a save point. If the PC was asleep or off at that moment, it shuts down ten minutes after you wake it or log in, for up to 3 hours afterwards; past that the task expires and the PC stays up. The task runs the exe from wherever you extracted it, so don't move the folder while a shutdown is pending.
 
-There is deliberately no cancel button. To cancel anyway, run `schtasks /delete /tn LifeControlButtonShutdown /f` beforehand, or `shutdown /a` during the final minute.
+There is deliberately no cancel button. To cancel anyway, run `schtasks /delete /tn LifeControlButtonShutdown /f` beforehand, or `shutdown /a` during the final ten minutes.
 
 ## Note
 This application relies on Windows Task Scheduler and the native `shutdown` command (Windows 10 and 11), so Linux and Mac are unsupported. Feel free to contribute.

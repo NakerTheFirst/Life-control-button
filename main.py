@@ -93,9 +93,10 @@ SHUTDOWN_TASK_NAME = 'LifeControlButtonShutdown'
 FIRE_SHUTDOWN_FLAG = '--fire-shutdown'
 
 # The shutdown task fires this long ahead of the moment and hands `shutdown /t`
-# the rest: Windows shows its final warning, open apps are force-closed (/t
-# above 0 implies /f), and `shutdown /a` can still cancel within that window
-SHUTDOWN_WARNING_S = 60
+# the rest: Windows shows its native ten-minute sign-out warning (time to reach
+# a save point), open apps are force-closed (/t above 0 implies /f), and
+# `shutdown /a` can still cancel within that window
+SHUTDOWN_WARNING_S = 10 * 60
 # A moment slept through (or missed while the PC was off) still fires on wake
 # within this window; past it the task expires, so the next morning stays up
 SHUTDOWN_CATCH_UP_S = 3 * 3600
@@ -292,7 +293,7 @@ def fire_shutdown(epoch):
     so it only acts from the warning window until the catch-up window closes.
     Starts Windows' shutdown with the seconds left - the full warning if the
     moment was slept through - then retires the task, so a later wake cannot
-    fire it again after a final-minute `shutdown /a`. Any shutdown already
+    fire it again after a `shutdown /a` in the warning window. Any shutdown already
     pending (an old countdown, an update restart) is replaced, since ours is
     due now and must not be lost to error 1190"""
     remaining = round(epoch - time.time())
@@ -1201,7 +1202,7 @@ class LifeControlButtonApp(QMainWindow):
 
     def leave_countdown_mode(self):
         """The shutdown moment passed yet the machine is still up (cancelled outside
-        the app with `shutdown /a` in the final minute), so hand the button back"""
+        the app with `shutdown /a` during the warning), so hand the button back"""
         self.countdown_timer.stop()
         self.control_button.setEnabled(True)
         self.control_button.setStyleSheet(BUTTON_STYLE_NORMAL)
