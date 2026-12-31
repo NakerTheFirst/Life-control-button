@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import winreg
+from ctypes import wintypes
 from datetime import datetime, timedelta
 from xml.sax.saxutils import escape
 
@@ -85,6 +86,28 @@ def resource_path(*relative_parts):
     """Resolve a resource path relative to the script or the PyInstaller bundle"""
     base_dir = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base_dir, *relative_parts)
+
+
+def set_class_icon(window):
+    """Give the native window class the app's icon, not just the window itself.
+    Explorer normally asks the window for its icon, but when the app is too busy
+    to answer (the logon rush) it falls back to the class icon. Qt only fills that
+    from an exe resource named IDI_ICON1, which PyInstaller does not write, so the
+    fallback was Windows' blank placeholder. Call before the window is shown"""
+    WM_GETICON, ICON_SMALL, ICON_BIG = 0x7F, 0, 1
+    GCLP_HICON, GCLP_HICONSM = -14, -34
+    send_message = ctypes.WinDLL('user32').SendMessageW
+    send_message.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    send_message.restype = ctypes.c_ssize_t
+    set_class_long = ctypes.WinDLL('user32').SetClassLongPtrW
+    set_class_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+    set_class_long.restype = ctypes.c_size_t
+
+    handle = int(window.winId())  # Creates the native window if there is none yet
+    for icon_size, class_field in ((ICON_BIG, GCLP_HICON), (ICON_SMALL, GCLP_HICONSM)):
+        icon_handle = send_message(handle, WM_GETICON, icon_size, 0)
+        if icon_handle:
+            set_class_long(handle, class_field, icon_handle)
 
 
 STARTUP_RUN_KEY = r'Software\Microsoft\Windows\CurrentVersion\Run'
@@ -1260,6 +1283,7 @@ if __name__ == "__main__":
     main_window = LifeControlButtonApp()
     main_window.center_window_on_primary_monitor()
 
+    set_class_icon(main_window)
     main_window.show()
     main_window.claim_initial_focus()
     sys.exit(app.exec())
